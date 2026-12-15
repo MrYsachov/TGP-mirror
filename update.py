@@ -1,4 +1,5 @@
-import json, re, urllib.request, urllib.parse
+import json, re, urllib.request, urllib.parse, socket, time, ipaddress
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -17,7 +18,7 @@ class Parser(HTMLParser):
             self.links.append(dict(server=s,port=p,secret=k,post=self.post))
 root=Path('site'); root.mkdir(exist_ok=True)
 f=root/'data.json'; old=json.loads(f.read_text()) if f.exists() else {'items':[],'sources':{}}
-items={(x['server'],x['port'],x['secret']):x for x in old['items']}; sources=old.get('sources',{})
+items={(x['channel'],x['server'],x['port'],x['secret']):x for x in old['items']}; sources=old.get('sources',{})
 for channel in ['ProxyMTProto','mtp4tg']:
     try:
         req=urllib.request.Request('https://t.me/s/'+channel,headers={'User-Agent':'Mozilla/5.0'})
@@ -25,10 +26,31 @@ for channel in ['ProxyMTProto','mtp4tg']:
         parser=Parser(); parser.feed(body)
         if not parser.links: raise ValueError('No proxy links found')
         for x in parser.links:
-            x['channel']=channel; x['date']=parser.dates.get(x['post'],''); items[(x['server'],x['port'],x['secret'])]=x
+            if x['post'].split('/')[0].lower()!=channel.lower(): continue
+            x['channel']=channel; x['date']=parser.dates.get(x['post'],''); items[(channel,x['server'],x['port'],x['secret'])]=x
         sources[channel]={'ok':True,'updated':datetime.now(timezone.utc).isoformat()}
     except Exception as e:
         sources[channel]={'ok':False,'updated':sources.get(channel,{}).get('updated'),'error':str(e)[:200]}
         print(channel,e)
-result=sorted(items.values(),key=lambda x:(x['date'],x['post']),reverse=True)[:300]
+result=[]
+for channel in ['ProxyMTProto','mtp4tg']:
+    result.extend(sorted((x for x in items.values() if x['channel']==channel),key=lambda x:(x['date'],x['post']),reverse=True)[:150])
+result.sort(key=lambda x:x['date'],reverse=True)
+def probe(x):
+    try:
+        addresses=socket.getaddrinfo(x['server'],int(x['port']),type=socket.SOCK_STREAM)
+        for family,kind,proto,_,addr in addresses:
+            if not ipaddress.ip_address(addr[0]).is_global: continue
+            with socket.socket(family,kind,proto) as s:
+                s.settimeout(2)
+                start=time.monotonic()
+                s.connect(addr)
+                return round((time.monotonic()-start)*1000)
+    except (OSError,ValueError): pass
+    return None
+with ThreadPoolExecutor(max_workers=16) as pool:
+    for x,ms in zip(result,pool.map(probe,result)):
+        x['tcp_ms']=ms
+        x['checked_at']=datetime.now(timezone.utc).isoformat()
+
 f.write_text(json.dumps({'items':result,'sources':sources},ensure_ascii=False))
